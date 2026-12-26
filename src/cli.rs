@@ -222,4 +222,94 @@ impl OutputFormat {
     pub fn is_machine_readable(self) -> bool {
         !matches!(self, Self::Human)
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Json => "json",
+            Self::Sarif => "sarif",
+            Self::Markdown => "markdown",
+        }
+    }
+}
+
+impl Args {
+    /// Resolve the output format from `--format` and the legacy `--json`
+    /// alias. Refuses combinations where the two disagree rather than
+    /// silently dropping `--json`.
+    pub fn resolve_output_format(&self) -> Result<OutputFormat, String> {
+        match (self.json, self.format) {
+            (true, Some(OutputFormat::Json)) | (true, None) => Ok(OutputFormat::Json),
+            (true, Some(other)) => Err(format!(
+                "--json cannot be used with --format {}: --json is an alias for --format json",
+                other.as_str()
+            )),
+            (false, Some(format)) => Ok(format),
+            (false, None) => Ok(OutputFormat::Human),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(argv: &[&str]) -> Args {
+        let mut full = vec!["cargo", "depcheck"];
+        full.extend_from_slice(argv);
+        let Cargo {
+            cmd: CargoCommand::Depcheck(args),
+        } = Cargo::try_parse_from(full).expect("valid CLI args");
+        args
+    }
+
+    #[test]
+    fn resolve_output_format_defaults_to_human() {
+        assert_eq!(
+            parse_args(&[]).resolve_output_format(),
+            Ok(OutputFormat::Human)
+        );
+    }
+
+    #[test]
+    fn resolve_output_format_accepts_single_flags_and_json_pair() {
+        assert_eq!(
+            parse_args(&["--json"]).resolve_output_format(),
+            Ok(OutputFormat::Json)
+        );
+        assert_eq!(
+            parse_args(&["--format", "human"]).resolve_output_format(),
+            Ok(OutputFormat::Human)
+        );
+        assert_eq!(
+            parse_args(&["--format", "json"]).resolve_output_format(),
+            Ok(OutputFormat::Json)
+        );
+        assert_eq!(
+            parse_args(&["--format", "markdown"]).resolve_output_format(),
+            Ok(OutputFormat::Markdown)
+        );
+        assert_eq!(
+            parse_args(&["--format", "sarif"]).resolve_output_format(),
+            Ok(OutputFormat::Sarif)
+        );
+        assert_eq!(
+            parse_args(&["--json", "--format", "json"]).resolve_output_format(),
+            Ok(OutputFormat::Json)
+        );
+    }
+
+    #[test]
+    fn resolve_output_format_rejects_json_with_other_formats() {
+        for name in ["human", "markdown", "sarif"] {
+            let err = parse_args(&["--json", "--format", name])
+                .resolve_output_format()
+                .expect_err("conflicting options should fail");
+            assert!(err.contains("--json"), "missing --json in {err:?}");
+            assert!(
+                err.contains(&format!("--format {name}")),
+                "missing --format {name} in {err:?}"
+            );
+        }
+    }
 }

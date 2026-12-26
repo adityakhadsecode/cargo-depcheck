@@ -296,6 +296,46 @@ fn explain_names_a_missing_crate_and_suggests_close_matches() {
 }
 
 #[test]
+fn json_flag_conflicts_with_non_json_format() {
+    for format in ["human", "markdown", "sarif"] {
+        depcheck()
+            .args([
+                "depcheck",
+                "--json",
+                "--format",
+                format,
+                "--no-advisories",
+                "--manifest-path",
+                NO_DEPS_MANIFEST,
+            ])
+            .assert()
+            .code(2)
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("--json"))
+            .stderr(predicate::str::contains(format!("--format {format}")));
+    }
+}
+
+#[test]
+fn json_flag_accepts_redundant_format_json() {
+    let assert = depcheck()
+        .args([
+            "depcheck",
+            "--json",
+            "--format",
+            "json",
+            "--no-advisories",
+            "--manifest-path",
+            NO_DEPS_MANIFEST,
+        ])
+        .assert()
+        .success();
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&assert.get_output().stdout).expect("valid JSON report");
+    assert_eq!(parsed["summary"]["total"], 0);
+}
+
+#[test]
 fn explain_rejects_sarif_which_describes_a_project_not_a_crate() {
     depcheck()
         .args([
@@ -310,6 +350,27 @@ fn explain_rejects_sarif_which_describes_a_project_not_a_crate() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("--format sarif"));
+}
+
+#[test]
+fn explain_rejects_json_with_conflicting_format() {
+    depcheck()
+        .args([
+            "depcheck",
+            "explain",
+            "serde",
+            "--json",
+            "--format",
+            "markdown",
+            "--no-advisories",
+            "--manifest-path",
+            NO_DEPS_MANIFEST,
+        ])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("--json"))
+        .stderr(predicate::str::contains("--format markdown"));
 }
 
 #[test]
