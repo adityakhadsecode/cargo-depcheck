@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use crate::registry::Metadata;
 use crate::report::{self, Finding};
-use crate::score::RiskLevel;
+use crate::score::{self, RiskLevel};
 
 const SARIF_SCHEMA: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 const SARIF_VERSION: &str = "2.1.0";
@@ -222,10 +222,10 @@ fn build_result(
         now,
     );
     let message = format!(
-        "{} {} scored {:.0}/100: {}",
+        "{} {} scored {:.1}/100: {}",
         finding.node.name,
         finding.node.version,
-        finding.risk.total,
+        score::rounded(finding.risk.total),
         reasons.join("; ")
     );
 
@@ -570,5 +570,58 @@ mod tests {
         assert!(value["runs"][0]["results"][0]["locations"].is_array());
         assert!(value["runs"][0]["results"][0]["partialFingerprints"].is_object());
         assert!(value["runs"][0]["results"][0]["message"]["text"].is_string());
+    }
+
+    #[test]
+    fn message_formats_rounded_score_with_one_decimal() {
+        let findings = vec![
+            test_finding("notice-crate", Version::new(1, 0, 0), RiskLevel::Low, 39.6),
+            test_finding(
+                "critical-crate",
+                Version::new(1, 0, 0),
+                RiskLevel::Critical,
+                70.4,
+            ),
+            test_finding("whole-crate", Version::new(1, 0, 0), RiskLevel::Warn, 40.0),
+            test_finding(
+                "rounded-crate",
+                Version::new(0, 1, 42),
+                RiskLevel::Warn,
+                66.64,
+            ),
+        ];
+        let meta_map = HashMap::new();
+        let now = Utc::now();
+        let log = build(
+            &findings,
+            &meta_map,
+            now,
+            Path::new("/nonexistent/Cargo.lock"),
+        );
+
+        let results = &log.runs[0].results;
+        assert_eq!(results[0].level, "note");
+        assert!(
+            results[0].message.text.contains("scored 39.6/100:"),
+            "unexpected notice message: {}",
+            results[0].message.text
+        );
+        assert_eq!(results[1].level, "error");
+        assert!(
+            results[1].message.text.contains("scored 70.4/100:"),
+            "unexpected critical message: {}",
+            results[1].message.text
+        );
+        assert_eq!(results[2].level, "warning");
+        assert!(
+            results[2].message.text.contains("scored 40.0/100:"),
+            "unexpected whole-number message: {}",
+            results[2].message.text
+        );
+        assert!(
+            results[3].message.text.contains("scored 66.6/100:"),
+            "unexpected rounded message: {}",
+            results[3].message.text
+        );
     }
 }
