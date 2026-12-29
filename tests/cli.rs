@@ -706,6 +706,264 @@ fn explain_reports_a_path_dependency_with_its_dependency_path() {
 }
 
 #[test]
+fn explain_selects_one_resolved_version_with_name_at_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    for (folder, version) in [("old", "1.0.0"), ("new", "2.0.0")] {
+        let pkg = root.join(folder);
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::write(pkg.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            pkg.join("Cargo.toml"),
+            format!("[package]\nname = \"codec\"\nversion = \"{version}\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+    }
+
+    let app = root.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(app.join("src/lib.rs"), "").unwrap();
+    let manifest = app.join("Cargo.toml");
+    fs::write(
+        &manifest,
+        r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+old = { package = "codec", path = "../old" }
+new = { package = "codec", path = "../new" }
+"#,
+    )
+    .unwrap();
+
+    // Exact `name@version` in human output explains only 2.0.0 and its path.
+    depcheck()
+        .args(["depcheck", "explain", "codec@2.0.0"])
+        .args([
+            "--max-paths",
+            "1",
+            "--offline",
+            "--no-advisories",
+            "--color",
+            "never",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("codec 2.0.0"))
+        .stdout(predicate::str::contains("codec 1.0.0").not())
+        .stdout(predicate::str::contains("app → codec 2.0.0"))
+        .stdout(predicate::str::contains("cargo tree -i codec@2.0.0"));
+
+    // Exact `name@version` in JSON filters both `resolved` and `paths` before `--max-paths`.
+    let json_selected = depcheck()
+        .args(["depcheck", "explain", "codec@2.0.0"])
+        .args([
+            "--max-paths",
+            "1",
+            "--json",
+            "--offline",
+            "--no-advisories",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let selected: serde_json::Value = serde_json::from_slice(&json_selected).unwrap();
+    assert_eq!(selected["crate"], "codec");
+    let resolved = selected["resolved"].as_array().unwrap();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0]["version"], "2.0.0");
+    let paths = selected["paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(
+        paths[0].as_array().unwrap().last().unwrap()["name"],
+        "codec"
+    );
+    assert_eq!(
+        paths[0].as_array().unwrap().last().unwrap()["version"],
+        "2.0.0"
+    );
+
+    // Bare name still explains all resolved versions.
+    let json_bare = depcheck()
+        .args(["depcheck", "explain", "codec"])
+        .args([
+            "--max-paths",
+            "1",
+            "--json",
+            "--offline",
+            "--no-advisories",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let bare: serde_json::Value = serde_json::from_slice(&json_bare).unwrap();
+    let bare_versions: Vec<&str> = bare["resolved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["version"].as_str().unwrap())
+        .collect();
+    assert_eq!(bare_versions.len(), 2);
+    assert!(bare_versions.contains(&"1.0.0"));
+    assert!(bare_versions.contains(&"2.0.0"));
+
+    // Absent version lists available versions and exits 2 (with clean stdout in --json mode).
+    depcheck()
+        .args(["depcheck", "explain", "codec@3.0.0"])
+        .args(["--json", "--offline", "--no-advisories", "--manifest-path"])
+        .arg(&manifest)
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(predicate::str::contains("codec@3.0.0"))
+        .stderr(predicate::str::contains(
+            "available versions of codec: 1.0.0, 2.0.0",
+        ));
+}
+
+#[test]
+fn explain_reports_ambiguity_when_multiple_sources_share_name_and_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Two path dependencies with the same (name, version) collide in Cargo.lock;
+    // a path dependency and a local git dependency represent two distinct Cargo
+    // sources for the same crate and version without any network access.
+    for folder in ["local", "git_copy"] {
+        let pkg = root.join(folder);
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::write(pkg.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"codec\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+    }
+
+    let git_copy = root.join("git_copy");
+    for args in [
+        &["init", "-b", "main"][..],
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "init",
+        ][..],
+    ] {
+        let output = std::process::Command::new("git")
+            .current_dir(&git_copy)
+            .args(args)
+            .output()
+            .expect("git must be available for test setup");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let git_url = {
+        let raw = git_copy.to_string_lossy().replace('\\', "/");
+        if raw.starts_with('/') {
+            format!("file://{raw}")
+        } else {
+            format!("file:///{raw}")
+        }
+    };
+
+    let app = root.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(app.join("src/lib.rs"), "").unwrap();
+    let manifest = app.join("Cargo.toml");
+    fs::write(
+        &manifest,
+        format!(
+            r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+local = {{ package = "codec", path = "../local" }}
+remote = {{ package = "codec", git = "{git_url}", branch = "main" }}
+"#
+        ),
+    )
+    .unwrap();
+
+    depcheck()
+        .args(["depcheck", "explain", "codec@1.0.0"])
+        .args(["--json", "--no-advisories", "--manifest-path"])
+        .arg(&manifest)
+        .assert()
+        .code(2)
+        .stdout("")
+        .stderr(predicate::str::contains("codec@1.0.0 is ambiguous"))
+        .stderr(predicate::str::contains("2 resolved packages match"))
+        .stderr(predicate::str::contains("git:"))
+        .stderr(predicate::str::contains("path:"))
+        .stderr(predicate::str::contains("cargo depcheck explain codec"));
+
+    // Bare name still explains both resolved copies.
+    let json_bare = depcheck()
+        .args(["depcheck", "explain", "codec"])
+        .args(["--json", "--no-advisories", "--manifest-path"])
+        .arg(&manifest)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let bare: serde_json::Value = serde_json::from_slice(&json_bare).unwrap();
+    assert_eq!(bare["resolved"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn explain_rejects_invalid_and_url_selectors_before_analysis() {
+    let dir = tempfile::tempdir().unwrap();
+    for selector in [
+        "codec@2.0",
+        "codec@",
+        "@1.0.0",
+        "path+file:///tmp/old#codec@1.0.0",
+    ] {
+        depcheck()
+            .current_dir(dir.path())
+            .args([
+                "depcheck",
+                "explain",
+                selector,
+                "--no-advisories",
+                "--manifest-path",
+                "Cargo.toml",
+            ])
+            .assert()
+            .code(2)
+            .stdout("")
+            .stderr(predicate::str::contains("error:"));
+    }
+}
+
+#[test]
 fn upgrade_help_documents_the_safety_controls() {
     depcheck()
         .args(["depcheck", "upgrade", "--help"])

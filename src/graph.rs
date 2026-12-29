@@ -160,6 +160,7 @@ pub fn dependency_paths(
     kinds: KindOptions,
     packages: &[String],
     target: &str,
+    target_version: Option<&semver::Version>,
     max_paths: usize,
 ) -> Result<Vec<Vec<PathStep>>> {
     let resolve = metadata
@@ -208,15 +209,17 @@ pub fn dependency_paths(
     }
 
     // A crate can be present in several versions, so the starting targets
-    // need the same fixed order as the parent lists.
+    // need the same fixed order as the parent lists. Filter by the requested
+    // version before BFS so `max_paths` only counts paths to that version.
     let mut targets: Vec<&PackageId> = resolve
         .nodes
         .iter()
         .map(|n| &n.id)
         .filter(|id| {
-            package_map
-                .get(*id)
-                .is_some_and(|pkg| pkg.name.as_str() == target)
+            package_map.get(*id).is_some_and(|pkg| {
+                pkg.name.as_str() == target
+                    && target_version.is_none_or(|version| &pkg.version == version)
+            })
         })
         .collect();
     targets.sort_by(|a, b| package_order(a, b));
@@ -999,8 +1002,15 @@ mod tests {
         // new map gets its own random iteration order, so repeating the
         // call is what would expose any remaining nondeterminism.
         for _ in 0..25 {
-            let paths =
-                dependency_paths(&metadata, KindOptions::default(), &[], "chain-leaf", 2).unwrap();
+            let paths = dependency_paths(
+                &metadata,
+                KindOptions::default(),
+                &[],
+                "chain-leaf",
+                None,
+                2,
+            )
+            .unwrap();
             let names: Vec<Vec<&str>> = paths
                 .iter()
                 .map(|path| path.iter().map(|step| step.name.as_str()).collect())
@@ -1013,5 +1023,78 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn dependency_paths_filters_by_version_before_applying_limit() {
+        let mut metadata = load_fixture("chain");
+        let leaf_pkg = metadata
+            .packages
+            .iter()
+            .find(|p| p.name.as_str() == "chain-leaf")
+            .unwrap()
+            .clone();
+        let resolve = metadata.resolve.as_ref().unwrap();
+        let leaf_node = resolve
+            .nodes
+            .iter()
+            .find(|n| n.id == leaf_pkg.id)
+            .unwrap()
+            .clone();
+        let root_id = metadata.workspace_members[0].clone();
+        let root_dep = resolve
+            .nodes
+            .iter()
+            .find(|n| n.id == root_id)
+            .unwrap()
+            .deps
+            .first()
+            .cloned()
+            .unwrap();
+
+        let v2_id = cargo_metadata::PackageId {
+            repr: format!("{}+v2", leaf_pkg.id.repr),
+        };
+        let mut v2_pkg = leaf_pkg.clone();
+        v2_pkg.id = v2_id.clone();
+        v2_pkg.version = semver::Version::new(2, 0, 0);
+        metadata.packages.push(v2_pkg);
+
+        let mut v2_node = leaf_node;
+        v2_node.id = v2_id.clone();
+        let resolve = metadata.resolve.as_mut().unwrap();
+        resolve.nodes.push(v2_node);
+        let root_node = resolve.nodes.iter_mut().find(|n| n.id == root_id).unwrap();
+        let mut dep = root_dep;
+        dep.pkg = v2_id.clone();
+        dep.name = "chain_leaf_v2".to_string();
+        root_node.deps.push(dep);
+        root_node.dependencies.push(v2_id);
+
+        let v2 = semver::Version::new(2, 0, 0);
+        let paths = dependency_paths(
+            &metadata,
+            KindOptions::default(),
+            &[],
+            "chain-leaf",
+            Some(&v2),
+            1,
+        )
+        .unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].last().unwrap().version, v2);
+
+        let v1 = leaf_pkg.version;
+        let paths = dependency_paths(
+            &metadata,
+            KindOptions::default(),
+            &[],
+            "chain-leaf",
+            Some(&v1),
+            1,
+        )
+        .unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].last().unwrap().version, v1);
     }
 }

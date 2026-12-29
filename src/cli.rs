@@ -185,7 +185,7 @@ pub struct Args {
 pub enum UtilityCommand {
     /// Show exactly how one crate's score was derived, and what pulls it in
     Explain {
-        /// Crate name, as it appears in the report
+        /// Crate name or exact name@version selector, as it appears in the report
         #[arg(value_name = "CRATE")]
         crate_name: String,
         /// Maximum dependency paths to print (positive, shortest first)

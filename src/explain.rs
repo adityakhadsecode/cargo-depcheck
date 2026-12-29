@@ -29,7 +29,7 @@ use crate::{advisories, analyze};
 /// to the report's version would imply changes to one affect the other.
 const EXPLAIN_SCHEMA_VERSION: u32 = 1;
 
-pub async fn run(args: &Args, crate_name: &str, max_paths: usize) -> Result<()> {
+pub async fn run(args: &Args, crate_spec: &str, max_paths: usize) -> Result<()> {
     let format = match args.output_format() {
         Ok(format) => format,
         Err(err) => {
@@ -56,23 +56,26 @@ pub async fn run(args: &Args, crate_name: &str, max_paths: usize) -> Result<()> 
             std::process::exit(2);
         }
     }
+    let target = match ExplainTarget::parse(crate_spec) {
+        Ok(target) => target,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(2);
+        }
+    };
+
     let machine_readable = format.is_machine_readable();
     let now = Timestamp::now();
     let analysis = analyze::run(args, machine_readable, now).await?;
 
-    // Every resolved version of the crate, worst first. A graph that holds
-    // two copies of the same crate is exactly when this command is most
-    // useful, so explaining only one of them would hide the interesting half.
-    let matches: Vec<&Finding> = analysis
-        .all_findings
-        .iter()
-        .filter(|finding| finding.node.name == crate_name)
-        .collect();
-
-    if matches.is_empty() {
-        report_not_found(crate_name, &analysis.all_findings);
-        std::process::exit(2);
-    }
+    // Bare names explain every resolved version of the crate (worst first);
+    // `name@version` narrows both score lookup and path search to that version.
+    let matches = match select_findings(&target, &analysis.all_findings) {
+        Selection::Matched(matches) => matches,
+        Selection::CrateNotFound => report_not_found(&target.name, &analysis.all_findings),
+        Selection::VersionNotFound { available } => report_version_not_found(&target, &available),
+        Selection::AmbiguousSource { sources } => report_ambiguous_source(&target, &sources),
+    };
 
     let kinds = KindOptions {
         include_build: args.include_build,
@@ -82,7 +85,8 @@ pub async fn run(args: &Args, crate_name: &str, max_paths: usize) -> Result<()> 
         &analysis.metadata,
         kinds,
         &args.packages,
-        crate_name,
+        &target.name,
+        target.version.as_ref(),
         max_paths,
     )?;
 
@@ -95,7 +99,7 @@ pub async fn run(args: &Args, crate_name: &str, max_paths: usize) -> Result<()> 
                 analysis.db.as_ref(),
                 now,
                 analysis.threshold,
-                analysis.ignored_names.contains(crate_name),
+                analysis.ignored_names.contains(&target.name),
             )
         })
         .collect();
@@ -106,7 +110,7 @@ pub async fn run(args: &Args, crate_name: &str, max_paths: usize) -> Result<()> 
                 schema_version: EXPLAIN_SCHEMA_VERSION,
                 tool_version: env!("CARGO_PKG_VERSION"),
                 generated_at: now.to_string(),
-                crate_name: crate_name.to_string(),
+                crate_name: target.name.clone(),
                 threshold: analysis.threshold,
                 resolved: explanations.iter().map(Explanation::to_json).collect(),
                 paths: paths
@@ -127,7 +131,8 @@ pub async fn run(args: &Args, crate_name: &str, max_paths: usize) -> Result<()> 
                 }
                 explanation.write_human(&mut out);
             }
-            write_paths(&mut out, crate_name, &paths, max_paths);
+            let display = target.display();
+            write_paths(&mut out, &display, &paths, max_paths);
             crate::write_report(&out)?;
         }
         OutputFormat::Sarif => unreachable!("rejected above"),
@@ -136,10 +141,101 @@ pub async fn run(args: &Args, crate_name: &str, max_paths: usize) -> Result<()> 
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExplainTarget {
+    name: String,
+    version: Option<Version>,
+}
+
+impl ExplainTarget {
+    fn parse(spec: &str) -> Result<Self, String> {
+        if spec.trim().is_empty() {
+            return Err(
+                "crate selector cannot be empty; pass <name> or <name>@<version>".to_string(),
+            );
+        }
+        if spec.contains("://") || spec.contains('#') {
+            return Err(format!(
+                "full Cargo package ID URL selectors are not supported: `{spec}`; \
+                 pass <name> or <name>@<version>"
+            ));
+        }
+        match spec.split_once('@') {
+            None => Ok(Self {
+                name: spec.to_string(),
+                version: None,
+            }),
+            Some(("", _)) => Err(format!(
+                "invalid crate selector `{spec}`: missing crate name before `@`"
+            )),
+            Some((name, "")) => Err(format!(
+                "invalid crate selector `{spec}`: missing version after `@` \
+                 (expected `{name}@<version>`)"
+            )),
+            Some((name, version_str)) => {
+                let version = Version::parse(version_str).map_err(|_| {
+                    format!(
+                        "invalid version `{version_str}` in selector `{spec}`: \
+                         expected an exact semantic version like `{name}@1.0.0`"
+                    )
+                })?;
+                Ok(Self {
+                    name: name.to_string(),
+                    version: Some(version),
+                })
+            }
+        }
+    }
+
+    fn display(&self) -> String {
+        match &self.version {
+            Some(version) => format!("{}@{version}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+enum Selection<'a> {
+    Matched(Vec<&'a Finding>),
+    CrateNotFound,
+    VersionNotFound { available: Vec<Version> },
+    AmbiguousSource { sources: Vec<String> },
+}
+
+fn select_findings<'a>(target: &ExplainTarget, all: &'a [Finding]) -> Selection<'a> {
+    let by_name: Vec<&Finding> = all
+        .iter()
+        .filter(|finding| finding.node.name == target.name)
+        .collect();
+    if by_name.is_empty() {
+        return Selection::CrateNotFound;
+    }
+    let Some(requested) = &target.version else {
+        return Selection::Matched(by_name);
+    };
+    let matches: Vec<&Finding> = by_name
+        .iter()
+        .copied()
+        .filter(|finding| &finding.node.version == requested)
+        .collect();
+    if matches.is_empty() {
+        let mut available: Vec<Version> = by_name.iter().map(|f| f.node.version.clone()).collect();
+        available.sort();
+        available.dedup();
+        return Selection::VersionNotFound { available };
+    }
+    if matches.len() > 1 {
+        let mut sources: Vec<String> = matches.iter().map(|f| f.node.source.clone()).collect();
+        sources.sort();
+        return Selection::AmbiguousSource { sources };
+    }
+    Selection::Matched(matches)
+}
+
 /// A crate name that isn't in the graph is almost always a typo or a crate
 /// that only appears as a dev/build dependency — both worth saying out loud,
 /// since "not found" alone leaves the user guessing which it was.
-fn report_not_found(crate_name: &str, all: &[Finding]) {
+fn report_not_found(crate_name: &str, all: &[Finding]) -> ! {
     eprintln!("error: {crate_name} is not in this project's analyzed dependency graph");
 
     let mut near: Vec<&str> = all
@@ -159,6 +255,45 @@ fn report_not_found(crate_name: &str, all: &[Finding]) {
     eprintln!(
         "  build-script and dev-only dependencies are excluded unless you pass \
          --include-build / --include-dev"
+    );
+    std::process::exit(2);
+}
+
+fn report_version_not_found(target: &ExplainTarget, available: &[Version]) -> ! {
+    let versions: Vec<String> = available.iter().map(ToString::to_string).collect();
+    eprintln!(
+        "error: {} is not in this project's analyzed dependency graph",
+        target.display()
+    );
+    eprintln!(
+        "  available versions of {}: {}",
+        target.name,
+        versions.join(", ")
+    );
+    eprintln!(
+        "  build-script and dev-only dependencies are excluded unless you pass \
+         --include-build / --include-dev"
+    );
+    std::process::exit(2);
+}
+
+fn report_ambiguous_source(target: &ExplainTarget, sources: &[String]) -> ! {
+    let version = target
+        .version
+        .as_ref()
+        .expect("ambiguity only occurs when selecting an explicit version");
+    eprintln!(
+        "error: {} is ambiguous: {} resolved packages match from different sources",
+        target.display(),
+        sources.len()
+    );
+    for source in sources {
+        eprintln!("  - {} {version} ({source})", target.name);
+    }
+    eprintln!(
+        "  full Cargo URL selectors are not supported; run `cargo depcheck explain {}` \
+         to see all resolved copies",
+        target.name
     );
     std::process::exit(2);
 }
@@ -873,5 +1008,96 @@ mod tests {
         let mut out = String::new();
         write_paths(&mut out, "cc", &[], 5);
         assert!(out.contains("--include-build"), "{out}");
+    }
+
+    #[test]
+    fn explain_target_parses_bare_names_and_exact_name_at_version() {
+        assert_eq!(
+            ExplainTarget::parse("codec"),
+            Ok(ExplainTarget {
+                name: "codec".into(),
+                version: None,
+            })
+        );
+        assert_eq!(
+            ExplainTarget::parse("codec@2.0.0"),
+            Ok(ExplainTarget {
+                name: "codec".into(),
+                version: Some(Version::new(2, 0, 0)),
+            })
+        );
+        assert_eq!(
+            ExplainTarget::parse("codec@2.0.0-rc.1+build")
+                .unwrap()
+                .display(),
+            "codec@2.0.0-rc.1+build"
+        );
+        for invalid in [
+            "",
+            "   ",
+            "@1.0.0",
+            "codec@",
+            "codec@2.0",
+            "codec@v2.0.0",
+            "codec@1.0.0@2.0.0",
+            "path+file:///tmp/old#codec@1.0.0",
+            "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0",
+        ] {
+            assert!(
+                ExplainTarget::parse(invalid).is_err(),
+                "expected `{invalid}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn select_findings_handles_bare_exact_missing_and_ambiguous_sources() {
+        let mut v1_a = finding("codec", "1.0.0", 0.0, RiskLevel::Low);
+        v1_a.node.source = "path:b".into();
+        let mut v1_b = finding("codec", "1.0.0", 0.0, RiskLevel::Low);
+        v1_b.node.source = "path:a".into();
+        let mut v2 = finding("codec", "2.0.0", 0.0, RiskLevel::Low);
+        v2.node.source = "path:c".into();
+        let all = vec![v1_a, v1_b, v2];
+
+        let bare = ExplainTarget::parse("codec").unwrap();
+        match select_findings(&bare, &all) {
+            Selection::Matched(found) => assert_eq!(found.len(), 3),
+            _ => panic!("expected all versions for bare name"),
+        }
+
+        let exact_v2 = ExplainTarget::parse("codec@2.0.0").unwrap();
+        match select_findings(&exact_v2, &all) {
+            Selection::Matched(found) => {
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0].node.version, Version::new(2, 0, 0));
+            }
+            _ => panic!("expected single v2 match"),
+        }
+
+        let missing_ver = ExplainTarget::parse("codec@3.0.0").unwrap();
+        match select_findings(&missing_ver, &all) {
+            Selection::VersionNotFound { available } => {
+                assert_eq!(
+                    available,
+                    vec![Version::new(1, 0, 0), Version::new(2, 0, 0)]
+                );
+            }
+            _ => panic!("expected VersionNotFound"),
+        }
+
+        let ambiguous = ExplainTarget::parse("codec@1.0.0").unwrap();
+        match select_findings(&ambiguous, &all) {
+            Selection::AmbiguousSource { sources } => {
+                assert_eq!(sources, vec!["path:a".to_string(), "path:b".to_string()]);
+            }
+            _ => panic!("expected AmbiguousSource"),
+        }
+
+        let missing_crate = ExplainTarget::parse("other@1.0.0").unwrap();
+        assert!(matches!(
+            select_findings(&missing_crate, &all),
+            Selection::CrateNotFound
+        ));
     }
 }
